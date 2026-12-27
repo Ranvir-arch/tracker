@@ -272,7 +272,8 @@
 
   $('form').addEventListener('submit', async event => {
     event.preventDefault();
-    const name = $('name').value.trim().toLowerCase();
+    // Accepts the plain name or the full email from Firebase.
+    const name = $('name').value.trim().toLowerCase().replace(/@example\.com$/, '');
     if (!NAMES.includes(name)) {
       $('error').textContent = 'Name not found. Check the spelling and try again.';
       return;
