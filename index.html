@@ -38,6 +38,7 @@
     border: 1px solid #a9b8ae;
     border-radius: 10px;
   }
+  #login label + input + label { margin-top: 16px; }
   #login button {
     width: 100%;
     margin-top: 12px;
@@ -50,6 +51,8 @@
     border-radius: 10px;
     cursor: pointer;
   }
+  button:disabled { opacity: .6; cursor: default; }
+  #loading { padding: 40vh 24px 0; text-align: center; }
   #error { min-height: 1.5em; margin: 8px 0 0; color: #b91c1c; }
 
   /* Number page */
@@ -64,7 +67,7 @@
   .bar { display: flex; align-items: center; gap: 12px; max-width: 1100px; margin: 0 auto; }
   #who { font-size: 1.2rem; font-weight: 700; text-transform: capitalize; }
   #count { margin-left: auto; font-variant-numeric: tabular-nums; }
-  #switch {
+  #signout {
     min-height: 40px;
     padding: 6px 12px;
     color: #fff;
@@ -132,12 +135,16 @@
 </head>
 <body>
 
-<main id="login">
+<p id="loading" role="status">Loading…</p>
+
+<main id="login" hidden>
   <form id="form">
     <h1>366 Tracker</h1>
-    <label for="name">Enter your name</label>
-    <input id="name" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="error" required>
-    <button>Open my numbers</button>
+    <label for="name">Name</label>
+    <input id="name" autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="error" required>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" aria-describedby="error" required>
+    <button id="open">Open my numbers</button>
     <p id="error" role="alert"></p>
   </form>
 </main>
@@ -147,7 +154,7 @@
     <div class="bar">
       <span id="who"></span>
       <span id="count"></span>
-      <button id="switch" type="button">Change name</button>
+      <button id="signout" type="button">Sign out</button>
     </div>
   </header>
   <main id="grid"></main>
@@ -155,36 +162,22 @@
 
 <div id="message" role="status" hidden></div>
 
-<script>
+<script type="module">
+  const SDK = 'https://www.gstatic.com/firebasejs/13.5.1/';
   const NAMES = ['ranvir', 'prabir'];
   const TOTAL = 366;
   const RESET_DELAY = 1500; // how long the completed grid stays visible
 
   const $ = id => document.getElementById(id);
-  const keyFor = name => 'tracker366:' + name;
-  let user = null;
+  // Firebase signs in by email, so each name has a made-up address behind it.
+  const emailFor = name => name + '@example.com';
+
+  let auth, db, authApi, storeApi;
+  let user = null;     // name that is signed in
+  let state = null;    // { round, ticked } once the saved numbers have loaded
+  let stopListening = null;
   let resetTimer = null;
   let messageTimer = null;
-
-  // Each name has its own saved list of ticked numbers.
-  function load(name) {
-    try {
-      const saved = JSON.parse(localStorage.getItem(keyFor(name)));
-      if (!Array.isArray(saved)) return new Set();
-      return new Set(saved.filter(n => Number.isInteger(n) && n >= 1 && n <= TOTAL));
-    } catch {
-      return new Set();
-    }
-  }
-
-  function save(name, ticked) {
-    try {
-      localStorage.setItem(keyFor(name), JSON.stringify([...ticked]));
-      return true;
-    } catch {
-      return false;
-    }
-  }
 
   function showMessage(text, ms) {
     clearTimeout(messageTimer);
@@ -193,19 +186,68 @@
     messageTimer = setTimeout(() => { $('message').hidden = true; }, ms);
   }
 
-  function render(ticked) {
+  function showView(id) {
+    for (const view of ['loading', 'login', 'app']) $(view).hidden = view !== id;
+  }
+
+  function render() {
     for (const cell of $('grid').children) {
       const n = Number(cell.dataset.n);
-      const done = ticked.has(n);
+      const done = !!state && state.ticked.has(n);
+      cell.disabled = !state;
       cell.classList.toggle('done', done);
       cell.setAttribute('aria-label', done ? n + ', ticked' : String(n));
     }
-    $('count').textContent = ticked.size + ' / ' + TOTAL;
+    $('count').textContent = state ? state.ticked.size + ' / ' + TOTAL : 'Loading…';
   }
 
-  function cancelReset() {
+  const docFor = name => storeApi.doc(db, 'trackers', name);
+
+  function openTracker(name) {
+    user = name;
+    state = null;
+    $('who').textContent = name;
+    render();
+    showView('app');
+    scrollTo(0, 0);
+
+    stopListening = storeApi.onSnapshot(docFor(name), { includeMetadataChanges: true }, snap => {
+      if (!snap.exists() && snap.metadata.fromCache) return; // not heard from the server yet
+      const data = snap.data() || { round: 1, ticked: [] };
+      state = { round: data.round, ticked: new Set(data.ticked) };
+      render();
+      // Wait until the server has every tick before starting again.
+      if (state.ticked.size === TOTAL && !snap.metadata.fromCache && !snap.metadata.hasPendingWrites) {
+        scheduleReset(name);
+      }
+    }, () => showMessage('Could not load your numbers. Reload the page to try again.', 8000));
+  }
+
+  function closeTracker() {
+    if (stopListening) stopListening();
     clearTimeout(resetTimer);
-    resetTimer = null;
+    stopListening = resetTimer = user = state = null;
+    $('message').hidden = true;
+  }
+
+  function scheduleReset(name) {
+    if (resetTimer) return;
+    showMessage('All ' + TOTAL + ' done! Starting again.', 3000);
+    resetTimer = setTimeout(async () => {
+      try {
+        // Rechecked on the server, so two devices cannot both reset.
+        await storeApi.runTransaction(db, async tx => {
+          const data = (await tx.get(docFor(name))).data();
+          if (data && data.ticked.length === TOTAL) {
+            tx.set(docFor(name), { round: data.round + 1, ticked: [] });
+          }
+        });
+        if (user === name) scrollTo(0, 0);
+      } catch {
+        if (user === name) showMessage('Could not start again. Reload the page to retry.', 8000);
+      }
+      if (user === name) resetTimer = null;
+    }, RESET_DELAY);
   }
 
   for (let n = 1; n <= TOTAL; n++) {
@@ -217,7 +259,18 @@
     $('grid').append(cell);
   }
 
-  $('form').addEventListener('submit', event => {
+  $('grid').addEventListener('click', event => {
+    const cell = event.target.closest('.num');
+    if (!cell || !state) return;
+    const n = Number(cell.dataset.n);
+    if (state.ticked.has(n)) return; // a tick can never be removed by tapping
+
+    // Shows at once, and is sent later if the phone is offline.
+    storeApi.setDoc(docFor(user), { round: state.round, ticked: storeApi.arrayUnion(n) }, { merge: true })
+      .catch(() => showMessage('Number ' + n + ' was not saved. Try again.', 5000));
+  });
+
+  $('form').addEventListener('submit', async event => {
     event.preventDefault();
     const name = $('name').value.trim().toLowerCase();
     if (!NAMES.includes(name)) {
@@ -225,56 +278,50 @@
       return;
     }
     $('error').textContent = '';
-    $('name').blur();
-    user = name;
-    $('who').textContent = name;
-    render(load(name));
-    $('login').hidden = true;
-    $('app').hidden = false;
-    scrollTo(0, 0);
-  });
-
-  $('switch').addEventListener('click', () => {
-    cancelReset();
-    user = null;
-    $('message').hidden = true;
-    $('app').hidden = true;
-    $('login').hidden = false;
-    $('name').value = '';
-    $('name').focus();
-  });
-
-  $('grid').addEventListener('click', event => {
-    const cell = event.target.closest('.num');
-    if (!cell || resetTimer) return;
-
-    const ticked = load(user);
-    const n = Number(cell.dataset.n);
-    if (ticked.has(n)) return; // a tick can never be removed by tapping
-    ticked.add(n);
-
-    // The reset is saved straight away, so closing the page now is safe.
-    const complete = ticked.size === TOTAL;
-    if (!save(user, complete ? new Set() : ticked)) {
-      showMessage('Could not save. Turn off private browsing and try again.', 5000);
-      return;
+    $('open').disabled = true;
+    try {
+      await authApi.signInWithEmailAndPassword(auth, emailFor(name), $('password').value);
+      document.activeElement.blur();
+    } catch (error) {
+      $('error').textContent = {
+        'auth/invalid-credential': 'Wrong password. Try again.',
+        'auth/wrong-password': 'Wrong password. Try again.',
+        'auth/user-not-found': 'This account has not been set up yet.',
+        'auth/too-many-requests': 'Too many tries. Wait a few minutes and try again.',
+        'auth/network-request-failed': 'No connection. Check your internet and try again.',
+      }[error.code] || 'Could not sign in (' + (error.code || 'unknown error') + ').';
     }
-    render(ticked);
-
-    if (complete) {
-      showMessage('All ' + TOTAL + ' done! Starting again.', 3000);
-      resetTimer = setTimeout(() => {
-        resetTimer = null;
-        render(load(user));
-        scrollTo(0, 0);
-      }, RESET_DELAY);
-    }
+    $('password').value = '';
+    $('open').disabled = false;
   });
 
-  // Keep the page current if the same list is open in another tab.
-  addEventListener('storage', () => {
-    if (user && !resetTimer) render(load(user));
-  });
+  $('signout').addEventListener('click', () => authApi.signOut(auth));
+
+  try {
+    const [appApi, authModule, storeModule, { firebaseConfig }] = await Promise.all([
+      import(SDK + 'firebase-app.js'),
+      import(SDK + 'firebase-auth.js'),
+      import(SDK + 'firebase-firestore.js'),
+      import('./firebase-config.js'),
+    ]);
+    authApi = authModule;
+    storeApi = storeModule;
+    const app = appApi.initializeApp(firebaseConfig);
+    auth = authApi.getAuth(app);
+    db = storeApi.initializeFirestore(app, {
+      localCache: storeApi.persistentLocalCache({ tabManager: storeApi.persistentMultipleTabManager() }),
+    });
+
+    // Firebase remembers the sign-in, so the password is needed once per device.
+    authApi.onAuthStateChanged(auth, account => {
+      closeTracker();
+      const name = account && NAMES.find(n => emailFor(n) === account.email);
+      if (name) openTracker(name);
+      else showView('login');
+    });
+  } catch {
+    $('loading').textContent = 'Could not connect. Check your internet and reload the page.';
+  }
 </script>
 </body>
 </html>
